@@ -442,7 +442,12 @@ impl Shapes {
                 if response.drag_started()
                     && let Some(p) = pressed.and_then(to_canvas)
                 {
-                    let grip = self.grip_at(m, ppp, pressed.unwrap_or_default());
+                    let grip = match self.grip_at(m, ppp, pressed.unwrap_or_default()) {
+                        // a shape held: a drag anywhere moves it, as Procreate's Transform (a new
+                        // one is drawn once this one is applied)
+                        Grip::New if self.rect.is_some() => Grip::Move,
+                        grip => grip,
+                    };
                     let was = match grip {
                         Grip::New => [p.x, p.y, p.x, p.y],
                         _ => self.rect.unwrap_or([p.x, p.y, p.x, p.y]),
@@ -476,7 +481,8 @@ impl Shapes {
                     .multi_touch()
                     .filter(|t| t.num_touches >= 2 && self.pens_down.is_empty() && (self.pinching || !holding));
                 if let Some(t) = touch {
-                    if let Some(drag) = self.drag.take()
+                    if !self.pinching
+                        && let Some(drag) = self.drag.take()
                         && drag.grip != Grip::New
                     {
                         self.rect = Some(drag.was);
@@ -485,8 +491,14 @@ impl Shapes {
                     self.guides = (None, None);
                     self.pinching = true;
                     let c = t.center_pos;
-                    let pan = t.translation_delta * ppp;
-                    session.view_gesture(c.x * ppp, c.y * ppp, pan.x, pan.y, t.zoom_delta, t.rotation_delta);
+                    if self.rect.is_some() {
+                        // a shape held: two fingers move, size and turn it about where they are,
+                        // as Procreate's Transform (a border only moves and sizes)
+                        self.pinched(t.center_pos, t.translation_delta, t.zoom_delta, t.rotation_delta, &to_canvas);
+                    } else {
+                        let pan = t.translation_delta * ppp;
+                        session.view_gesture(c.x * ppp, c.y * ppp, pan.x, pan.y, t.zoom_delta, t.rotation_delta);
+                    }
                     ctx.request_repaint();
                 }
                 if self.pinching {
@@ -773,8 +785,8 @@ impl Shapes {
                     ui.add_space(14.0);
                     // turns, as the Selection tool's
                     let held = self.rect.is_some();
-                    let turnable = held && self.kind != ShapeKind::Line;
-                    ui.add_enabled_ui(held, |ui| {
+                    let turnable = held && self.kind != ShapeKind::Line && !self.border;
+                    ui.add_enabled_ui(held && !self.border, |ui| {
                         if tile(ui, false, "Rotate 90°", |p, r, ink| turn_icon(p, r, "90", ink)) {
                             self.rotate();
                             self.match_corner(&cut, &kept);
@@ -1163,7 +1175,8 @@ impl Shapes {
     /// Where the rotate dot is (points): above the box's top middle as the shape faces; none for
     /// a line.
     fn rotate_dot(&self, m: [f32; 6], ppp: f32, per_point: f32) -> Option<Pos2> {
-        if self.kind == ShapeKind::Line {
+        // a border stays square to the card
+        if self.kind == ShapeKind::Line || self.border {
             return None;
         }
         let [x0, y0, x1, _] = normal(self.rect?);
@@ -1399,6 +1412,50 @@ impl Shapes {
     }
 
     /// The shape turned a quarter about its middle.
+    /// Two fingers on the canvas with a shape held: it goes with them, as Procreate's Transform
+    /// (`centre` where they are now, having come `moved` since the last frame, spread `zoom` times
+    /// and turned `turn` radians): moved, sized about them and turned about them (a border isn't
+    /// turned, a line's ends turn).
+    fn pinched(
+        &mut self,
+        centre: Pos2,
+        moved: egui::Vec2,
+        zoom: f32,
+        turn: f32,
+        to_canvas: &dyn Fn(Pos2) -> Option<Pos2>,
+    ) {
+        let (Some(r), Some(now), Some(was)) = (self.rect, to_canvas(centre), to_canvas(centre - moved)) else {
+            return;
+        };
+        let zoom = if zoom.is_finite() && zoom > 0.0 { zoom } else { 1.0 };
+        let turn = if self.border || !turn.is_finite() { 0.0 } else { turn };
+        let (sin, cos) = turn.sin_cos();
+        // a point carried along: moved with the fingers, then out from them and round them
+        let carry = |x: f32, y: f32| {
+            // (x + now - was, less now: as far from them as it was from where they were)
+            let (dx, dy) = ((x - was.x) * zoom, (y - was.y) * zoom);
+            (now.x + dx * cos - dy * sin, now.y + dx * sin + dy * cos)
+        };
+        let [x0, y0, x1, y1] = r;
+        if self.kind == ShapeKind::Line {
+            let (ax, ay) = carry(x0, y0);
+            let (bx, by) = carry(x1, y1);
+            self.rect = Some([ax, ay, bx, by]);
+            return;
+        }
+        // the box sized about its middle as that middle is carried, and turned with them
+        let (cx, cy) = carry((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+        let (hw, hh) = ((x1 - x0).abs() * zoom / 2.0, (y1 - y0).abs() * zoom / 2.0);
+        if hw < 1.0 || hh < 1.0 {
+            return;
+        }
+        self.rect = Some([cx - hw, cy - hh, cx + hw, cy + hh]);
+        self.angle += turn;
+        if !self.border && !self.matched {
+            self.corner *= zoom;
+        }
+    }
+
     /// The Border chosen: a rounded rectangle's edge, on the card's cut when nothing is held yet
     /// (else the shape held becomes one), its rim an eighth of an inch to start.
     fn choose_border(&mut self, cut: &PlacedShape, per_inch: f32) {
@@ -1406,6 +1463,7 @@ impl Shapes {
             self.width = (per_inch * 0.125).max(2.0);
         }
         self.border = true;
+        self.angle = 0.0;
         self.kind = ShapeKind::Rectangle;
         self.rounded = true;
         self.make = ShapeMake::Outline;

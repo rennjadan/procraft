@@ -5542,6 +5542,84 @@ mod tests {
         assert!((painted as f32) < cw * ch * 0.4, "only its rim: {painted} of {}", cw * ch);
     }
 
+    /// A shape held, as Procreate's Transform: a pen's drag outside it moves it (no new shape), two
+    /// fingers move and size it about them, and turn it; a border is sized and moved, never turned.
+    #[test]
+    fn a_held_shape_moves_by_a_drag_anywhere_and_sizes_by_a_pinch() {
+        let Some(mut w) = Window::open(vec2(1440.0, 960.0), true) else { return };
+        w.ui.shapes.open();
+        w.frame();
+        w.frame();
+        let paper = w.paper();
+        let c = paper.center();
+        let tap = |w: &mut Window, at: Pos2| {
+            w.pen(TouchPhase::Started, at);
+            w.frame();
+            w.pen(TouchPhase::Ended, at);
+            w.frame();
+            w.frame();
+        };
+        // an ellipse drawn with the pen
+        tap(&mut w, pos2(188.0, 960.0 - 230.0 + 138.0));
+        w.pen_stroke(c - vec2(80.0, 50.0), c + vec2(80.0, 50.0), 12);
+        let (before, _) = w.ui.shapes.live(&w.session, 1.0).expect("an ellipse held");
+        // dragged from outside it: moved, as big as it was
+        let outside = c + vec2(150.0, 120.0);
+        w.pen_stroke(outside, outside + vec2(40.0, -30.0), 10);
+        let (after, _) = w.ui.shapes.live(&w.session, 1.0).expect("still held");
+        let size = |r: [f32; 4]| (r[2] - r[0], r[3] - r[1]);
+        let mid = |r: [f32; 4]| ((r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0);
+        let (bw, bh) = size(before);
+        assert!((size(after).0 - bw).abs() < 1.0 && (size(after).1 - bh).abs() < 1.0, "{before:?} {after:?}");
+        // (canvas pixels a point here: the ellipse was dragged 160 points across)
+        let k = bw / 160.0;
+        let (dx, dy) = (mid(after).0 - mid(before).0, mid(after).1 - mid(before).1);
+        assert!((dx - 40.0 * k).abs() < 2.0 && (dy + 30.0 * k).abs() < 2.0, "moved: {dx} {dy} ({k} a point)");
+        // two fingers spread and turned about its middle: bigger, and turned
+        let pinch = |w: &mut Window, from: f32, to: f32, turn: f32, at: Pos2| {
+            let place = |r: f32, t: f32, side: f32| at + vec2(t.cos(), t.sin()) * r * side;
+            w.finger(8801, TouchPhase::Started, place(from, 0.0, -1.0));
+            w.finger(8802, TouchPhase::Started, place(from, 0.0, 1.0));
+            w.frame();
+            for k in 1..=10 {
+                let f = k as f32 / 10.0;
+                let (r, t) = (from + (to - from) * f, turn * f);
+                w.finger(8801, TouchPhase::Moved, place(r, t, -1.0));
+                w.finger(8802, TouchPhase::Moved, place(r, t, 1.0));
+                w.frame();
+            }
+            let (r, t) = (to, turn);
+            w.finger(8801, TouchPhase::Ended, place(r, t, -1.0));
+            w.finger(8802, TouchPhase::Ended, place(r, t, 1.0));
+            w.frame();
+            w.frame();
+        };
+        let held = |w: &Window| w.ui.shapes.live(&w.session, 1.0).expect("held").0;
+        let view = w.session.view_matrix();
+        let r = held(&w);
+        let (mx, my) = mid(r);
+        let on_screen = pos2(view[0] * mx + view[2] * my + view[4], view[1] * mx + view[3] * my + view[5]);
+        pinch(&mut w, 60.0, 90.0, 0.4, on_screen);
+        let grown = held(&w);
+        let ratio = size(grown).0 / size(r).0;
+        assert!((ratio - 1.5).abs() < 0.08, "sized 1.5 times: {ratio}");
+        let (deg, _) = w.ui.shapes.turn(&w.session, 1.0);
+        assert!((deg - 0.4_f32.to_degrees()).abs() < 3.0, "turned with them: {deg}");
+        assert_eq!(w.session.view_matrix(), view, "the canvas stays put");
+        // applied, and a Border: sized by a pinch, never turned, no rotate dot
+        tap(&mut w, pos2(1330.0, 960.0 - 230.0 + 88.0));
+        tap(&mut w, pos2(138.0, 960.0 - 230.0 + 138.0));
+        let r = held(&w);
+        let (mx, my) = mid(r);
+        let on_screen = pos2(view[0] * mx + view[2] * my + view[4], view[1] * mx + view[3] * my + view[5]);
+        pinch(&mut w, 100.0, 80.0, 0.5, on_screen);
+        let shrunk = held(&w);
+        let ratio = size(shrunk).0 / size(r).0;
+        assert!((ratio - 0.8).abs() < 0.05, "a border sized: {ratio}");
+        let (deg, dot) = w.ui.shapes.turn(&w.session, 1.0);
+        assert!(deg.abs() < 1e-3 && dot.is_none(), "a border never turns: {deg} {dot:?}");
+    }
+
     /// The shapes panel, drawn to a picture (to look at; not run with the rest).
     #[test]
     #[ignore]
