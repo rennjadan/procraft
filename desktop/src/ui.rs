@@ -4445,6 +4445,96 @@ mod tests {
             }
         }
 
+        /// A frame drawn on the processor into a PNG at `path` (the interface only, the pictures it
+        /// loaded before this frame plain): to look at a layout.
+        fn snapshot(&mut self, path: &str) {
+            use std::collections::HashMap;
+            self.time += 1.0 / 60.0;
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+                time: Some(self.time),
+                events: std::mem::take(&mut self.events),
+                ..RawInput::default()
+            };
+            let Window { ctx, ui, input, session, .. } = &mut *self;
+            let mut output = ctx.clone().run_ui(raw, |egui_ui| ui.show(egui_ui, session, input));
+            let mut textures: HashMap<egui::TextureId, egui::ColorImage> = HashMap::new();
+            textures.insert(egui::TextureId::default(), ctx.fonts(|f| f.image()));
+            for (id, deltas) in &output.textures_delta.set {
+                for delta in deltas {
+                    if delta.pos.is_none() {
+                        let egui::ImageData::Color(image) = &delta.image;
+                        textures.insert(*id, (**image).clone());
+                    }
+                }
+            }
+            output.textures_delta.clear();
+            let prims = ctx.tessellate(output.shapes, 1.0);
+            let (w, h) = (self.size.x as usize, self.size.y as usize);
+            let mut px = vec![[24.0f32, 24.0, 24.0]; w * h];
+            let sample = |id: &egui::TextureId, uv: Pos2| -> [f32; 4] {
+                let Some(t) = textures.get(id) else { return [1.0; 4] };
+                let x = ((uv.x * t.size[0] as f32) as usize).min(t.size[0] - 1);
+                let y = ((uv.y * t.size[1] as f32) as usize).min(t.size[1] - 1);
+                let c = t.pixels.get(y * t.size[0] + x).copied().unwrap_or(Color32::WHITE);
+                [c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0, c.a() as f32 / 255.0]
+            };
+            for prim in prims {
+                let egui::epaint::Primitive::Mesh(mesh) = prim.primitive else { continue };
+                let clip = prim.clip_rect;
+                for tri in mesh.indices.chunks(3) {
+                    let [Some(a), Some(b), Some(c)] =
+                        [0, 1, 2].map(|k| tri.get(k).and_then(|&i| mesh.vertices.get(i as usize)))
+                    else {
+                        continue;
+                    };
+                    let (x0, x1) = (
+                        a.pos.x.min(b.pos.x).min(c.pos.x).max(clip.left()).max(0.0),
+                        a.pos.x.max(b.pos.x).max(c.pos.x).min(clip.right()).min(w as f32),
+                    );
+                    let (y0, y1) = (
+                        a.pos.y.min(b.pos.y).min(c.pos.y).max(clip.top()).max(0.0),
+                        a.pos.y.max(b.pos.y).max(c.pos.y).min(clip.bottom()).min(h as f32),
+                    );
+                    let area = (b.pos - a.pos).x * (c.pos - a.pos).y - (b.pos - a.pos).y * (c.pos - a.pos).x;
+                    if area.abs() < 1e-6 {
+                        continue;
+                    }
+                    for y in (y0.floor() as usize)..(y1.ceil() as usize).min(h) {
+                        for x in (x0.floor() as usize)..(x1.ceil() as usize).min(w) {
+                            let p = pos2(x as f32 + 0.5, y as f32 + 0.5);
+                            let wa = ((b.pos - p).x * (c.pos - p).y - (b.pos - p).y * (c.pos - p).x) / area;
+                            let wb = ((c.pos - p).x * (a.pos - p).y - (c.pos - p).y * (a.pos - p).x) / area;
+                            let wc = 1.0 - wa - wb;
+                            if wa < 0.0 || wb < 0.0 || wc < 0.0 {
+                                continue;
+                            }
+                            let col = |v: &egui::epaint::Vertex| {
+                                let c = egui::Rgba::from(v.color);
+                                [c.r(), c.g(), c.b(), c.a()]
+                            };
+                            let (ca, cb, cc) = (col(a), col(b), col(c));
+                            let uv =
+                                pos2(a.uv.x * wa + b.uv.x * wb + c.uv.x * wc, a.uv.y * wa + b.uv.y * wb + c.uv.y * wc);
+                            let t = sample(&mesh.texture_id, uv);
+                            let lin = |k: usize| (ca[k] * wa + cb[k] * wb + cc[k] * wc) * t[k];
+                            let alpha = (ca[3] * wa + cb[3] * wb + cc[3] * wc) * t[3];
+                            if let Some(d) = px.get_mut(y * w + x) {
+                                for (k, channel) in d.iter_mut().enumerate() {
+                                    // premultiplied, in linear light
+                                    let dst = (*channel / 255.0).powf(2.2);
+                                    let out = lin(k) + dst * (1.0 - alpha);
+                                    *channel = out.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let bytes: Vec<u8> = px.iter().flat_map(|c| c.map(|v| v as u8)).collect();
+            image::save_buffer(path, &bytes, w as u32, h as u32, image::ExtendedColorType::Rgb8).unwrap();
+        }
+
         /// From now on each frame draws the canvas too, as the app's window does: the frames lay
         /// what they lay (a stroke's end), and the Reference window reads the canvas after them.
         fn draw_canvas(&mut self) {
@@ -5419,6 +5509,55 @@ mod tests {
         w.ui.gestures.set(GesturePurpose::General, "FINGER_PAINT".into(), true);
         w.frame();
         assert!(w.ui.gestures.is_on(GesturePurpose::General, "FINGER_PAINT".into()));
+    }
+
+    /// The shapes panel's Border, tapped with the pen: a rim laid on the card's edge, and applied,
+    /// only its edge painted (the middle left clear); nothing reaching the canvas through the
+    /// panel's taps.
+    #[test]
+    fn the_border_tile_lays_a_rim_on_the_card_s_edge() {
+        let Some(mut w) = Window::open(vec2(1440.0, 960.0), true) else { return };
+        w.ui.shapes.open();
+        w.frame();
+        w.frame();
+        let tap = |w: &mut Window, at: Pos2| {
+            w.pen(TouchPhase::Started, at);
+            w.frame();
+            w.pen(TouchPhase::Ended, at);
+            w.frame();
+            w.frame();
+        };
+        // the third shape along the panel's second row
+        tap(&mut w, pos2(138.0, 960.0 - 230.0 + 138.0));
+        let info = w.session.info();
+        let (cw, ch) = (info.width as f32, info.height as f32);
+        let (rect, _) = w.ui.shapes.live(&w.session, 1.0).expect("a border held");
+        let [x0, y0, x1, y1] = rect;
+        assert!(x0 >= 0.0 && y0 >= 0.0 && x1 <= cw && y1 <= ch && x1 - x0 > cw * 0.8, "on the cut: {rect:?}");
+        // (shown on the layer as it is held, as the tool does)
+        // Apply, at the first row's right
+        tap(&mut w, pos2(1330.0, 960.0 - 230.0 + 88.0));
+        let painted = w.painted();
+        assert!(painted > 0, "the rim painted");
+        assert!((painted as f32) < cw * ch * 0.4, "only its rim: {painted} of {}", cw * ch);
+    }
+
+    /// The shapes panel, drawn to a picture (to look at; not run with the rest).
+    #[test]
+    #[ignore]
+    fn shapes_panel_picture() {
+        let Some(mut w) = Window::open(vec2(1440.0, 960.0), true) else { return };
+        w.ui.shapes.open();
+        for _ in 0..3 {
+            w.frame();
+        }
+        w.snapshot("/tmp/shapes_panel.png");
+        // a border chosen, on the card's edge
+        w.ui.shapes.pick_border_for_tests();
+        for _ in 0..3 {
+            w.frame();
+        }
+        w.snapshot("/tmp/shapes_border.png");
     }
 
     /// Shapes: a rectangle drawn with the pen, then each of its dots dragged with the pen (the

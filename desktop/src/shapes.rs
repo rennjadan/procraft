@@ -111,7 +111,6 @@ pub struct Shapes {
     pens_down: Vec<u64>,
     /// The guides it snapped to this frame (canvas x, canvas y).
     guides: (Option<f32>, Option<f32>),
-    card_open: bool,
     tab: Tab,
     /// The lasso being drawn freehand, and the points tapped (canvas pixels); erasing, not filling;
     /// its path smoothed.
@@ -133,6 +132,11 @@ pub struct Shapes {
     pending_lasso: Option<(Vec<Pos2>, [f32; 3])>,
     /// The rectangle's corners are rounded (else square, whatever the radius).
     rounded: bool,
+    /// A border: a rounded rectangle's edge, `width` wide inside it, its inner corners following
+    /// its outer ones (a card's rim, laid on its cut).
+    border: bool,
+    /// The card's settings shown over the panel.
+    card_open: bool,
     /// The shape as last shown on the layer (none while nothing shows), and the colour painted
     /// with.
     shown: Option<ShapeSpec>,
@@ -170,6 +174,7 @@ impl Default for Shapes {
             shown_with: None,
             pending_lasso: None,
             rounded: false,
+            border: false,
             shown: None,
             rgb: [0.0; 3],
         }
@@ -568,29 +573,13 @@ impl Shapes {
                         self.discard(session);
                     }
                 }
-                // what it will make, the card's cut and what was placed, faintly
-                let painter = ui.painter();
-                let faint = Stroke::new(1.0, Color32::from_rgba_unmultiplied(120, 200, 255, 110));
+                // what it will make (the shapes placed and the card's cut aren't drawn: they are
+                // only snapped to, a guide line showing while one is)
+                let painter = ui.painter().with_clip_rect(canvas_area);
+                let painter = &painter;
                 let outline = |spec: &ShapeSpec| -> Vec<Pos2> {
                     shape_points(*spec).as_chunks::<2>().0.iter().map(|[x, y]| to_window(m, ppp, *x, *y)).collect()
                 };
-                let rect_spec = |p: &PlacedShape| ShapeSpec {
-                    kind: ShapeKind::Rectangle,
-                    make: ShapeMake::Fill,
-                    x0: p.x0,
-                    y0: p.y0,
-                    x1: p.x1,
-                    y1: p.y1,
-                    corner: p.corner,
-                    width: 0.0,
-                    r: 0.0,
-                    g: 0.0,
-                    b: 0.0,
-                    angle: 0.0,
-                };
-                for p in kept.iter().chain(std::iter::once(&cut)) {
-                    painter.add(Shape::closed_line(outline(&rect_spec(p)), faint));
-                }
                 if let Some(x) = self.guides.0 {
                     painter
                         .line_segment([to_window(m, ppp, x, 0.0), to_window(m, ppp, x, ch)], Stroke::new(1.0, GUIDE));
@@ -637,185 +626,242 @@ impl Shapes {
                 }
             },
         );
-        // the panel along the bottom
+        // the panel along the bottom: rows that stay put (nothing in it scrolls or drags), the tools
+        // and what ends them on the first, the shapes on the second, the chosen one's settings on
+        // the third
         let panel = Rect::from_min_max(pos2(window.left(), window.bottom() - PANEL_HEIGHT), window.max);
-        // it stays its own height at the window's foot (never pushed up over the canvas, where it
-        // took the presses meant for a shape's dots); what doesn't fit scrolls, by a swipe too
+        let per_inch = cw / (card.width_in + 2.0 * card.bleed_in).max(0.1);
         egui::Area::new(Id::unique("shapes panel"))
             .fixed_pos(panel.min)
             .constrain(false)
             .order(Order::Foreground)
             .show(ctx, |ui| {
-                ui.painter().rect_filled(panel, 0, Color32::from_rgba_unmultiplied(30, 30, 30, 240));
+                ui.painter().rect_filled(panel, 0, Color32::from_rgb(30, 30, 30));
+                ui.painter().hline(panel.x_range(), panel.top(), Stroke::new(1.0, Color32::from_gray(60)));
                 ui.allocate_rect(panel, Sense::click());
                 let inner = panel.shrink2(vec2(16.0, 10.0));
-                let mut outer = ui.new_child(egui::UiBuilder::new().max_rect(inner));
-                outer.set_clip_rect(inner);
-                egui::ScrollArea::both()
-                    .id_salt("shapes panel scroll")
-                    .auto_shrink([false, false])
-                    .max_width(inner.width())
-                    .max_height(inner.height())
-                    .show(&mut outer, |ui| {
-                        ui.visuals_mut().override_text_color = Some(Color32::from_gray(225));
-                        ui.spacing_mut().button_padding = vec2(10.0, 6.0);
-                        ui.horizontal(|ui| {
-                            for (tab, name) in
-                                [(Tab::Shapes, "Shapes"), (Tab::Lasso, "Lasso"), (Tab::Gradient, "Gradient")]
-                            {
-                                let label = egui::RichText::new(name).strong().size(15.0);
-                                if ui.add(egui::Button::selectable(self.tab == tab, label)).clicked() && self.tab != tab
-                                {
-                                    // leaving the gradient keeps it
-                                    if self.tab == Tab::Gradient {
-                                        self.end_gradient(session, true);
-                                    }
-                                    if self.tab == Tab::Shapes {
-                                        said = self.commit(session);
-                                    }
-                                    self.tab = tab;
-                                    self.lasso.clear();
-                                    self.taps.clear();
+                let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+                ui.set_clip_rect(inner);
+                ui.visuals_mut().override_text_color = Some(Color32::from_gray(225));
+                ui.spacing_mut().button_padding = vec2(12.0, 6.0);
+                ui.spacing_mut().slider_width = 170.0;
+                // the tools, and on the right what ends the shape (or the tool)
+                ui.horizontal(|ui| {
+                    ui.set_height(32.0);
+                    for (tab, name) in [(Tab::Shapes, "Shapes"), (Tab::Lasso, "Lasso"), (Tab::Gradient, "Gradient")] {
+                        let label = egui::RichText::new(name).strong().size(15.0);
+                        if ui.add(egui::Button::selectable(self.tab == tab, label)).clicked() && self.tab != tab {
+                            // leaving the gradient keeps it
+                            if self.tab == Tab::Gradient {
+                                self.end_gradient(session, true);
+                            }
+                            if self.tab == Tab::Shapes {
+                                said = self.commit(session);
+                            }
+                            self.tab = tab;
+                            self.card_open = false;
+                            self.lasso.clear();
+                            self.taps.clear();
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button(egui::RichText::new("Done").strong()).clicked() {
+                            close = true;
+                        }
+                        if self.tab == Tab::Shapes {
+                            let open = self.rect.is_some();
+                            let apply = egui::Button::new(egui::RichText::new("Apply").strong()).fill(argb(pc::ACCENT));
+                            if ui.add_enabled(open, apply).clicked() {
+                                said = self.commit(session).or(said.take());
+                            }
+                            if ui.add_enabled(open, egui::Button::new("Cancel")).clicked() {
+                                self.discard(session);
+                            }
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                if self.tab == Tab::Lasso {
+                    self.lasso_panel(&mut ui, session, rgb, &mut said);
+                    return;
+                }
+                if self.tab == Tab::Gradient {
+                    self.gradient_panel(&mut ui, session, rgb, &mut said);
+                    return;
+                }
+                // the shapes, what they make, square, and the turns, as pictures
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    #[derive(Clone, Copy, PartialEq)]
+                    enum Pick {
+                        Kind(ShapeKind, bool),
+                        Border,
+                    }
+                    let tiles: [(&str, Pick); 9] = [
+                        ("Rectangle", Pick::Kind(ShapeKind::Rectangle, false)),
+                        ("Rounded rectangle", Pick::Kind(ShapeKind::Rectangle, true)),
+                        ("Border: a rim inside the card's edge", Pick::Border),
+                        ("Ellipse", Pick::Kind(ShapeKind::Ellipse, false)),
+                        ("Line", Pick::Kind(ShapeKind::Line, false)),
+                        ("Triangle", Pick::Kind(ShapeKind::Triangle, false)),
+                        ("Diamond", Pick::Kind(ShapeKind::Diamond, false)),
+                        ("Hexagon", Pick::Kind(ShapeKind::Hexagon, false)),
+                        ("Star", Pick::Kind(ShapeKind::Star, false)),
+                    ];
+                    for (name, pick) in tiles {
+                        let on = match pick {
+                            Pick::Border => self.border,
+                            Pick::Kind(kind, rounded) => {
+                                !self.border
+                                    && self.kind == kind
+                                    && (kind != ShapeKind::Rectangle || self.rounded == rounded)
+                            }
+                        };
+                        let drawn = |p: &egui::Painter, r: Rect, ink: Color32| match pick {
+                            Pick::Border => border_icon(p, r, ink),
+                            Pick::Kind(kind, rounded) => kind_icon(p, r, kind, rounded, ink),
+                        };
+                        if !tile(ui, on, name, drawn) {
+                            continue;
+                        }
+                        match pick {
+                            Pick::Border => self.choose_border(&cut, per_inch),
+                            Pick::Kind(kind, rounded) => {
+                                if self.border {
+                                    self.border = false;
+                                    self.make = ShapeMake::Fill;
                                 }
-                            }
-                            ui.separator();
-                            if ui.button("Done").clicked() {
-                                close = true;
-                            }
-                        });
-                        ui.add_space(4.0);
-                        if self.tab == Tab::Lasso {
-                            self.lasso_panel(ui, session, rgb, &mut said);
-                            return;
-                        }
-                        if self.tab == Tab::Gradient {
-                            self.gradient_panel(ui, session, rgb, &mut said);
-                            return;
-                        }
-                        // the shapes, what they make, and square, as pictures
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            let tiles: [(&str, ShapeKind, bool); 8] = [
-                                ("Rectangle", ShapeKind::Rectangle, false),
-                                ("Rounded rectangle", ShapeKind::Rectangle, true),
-                                ("Ellipse", ShapeKind::Ellipse, false),
-                                ("Line", ShapeKind::Line, false),
-                                ("Triangle", ShapeKind::Triangle, false),
-                                ("Diamond", ShapeKind::Diamond, false),
-                                ("Hexagon", ShapeKind::Hexagon, false),
-                                ("Star", ShapeKind::Star, false),
-                            ];
-                            for (name, kind, rounded) in tiles {
-                                let on = self.kind == kind && (kind != ShapeKind::Rectangle || self.rounded == rounded);
-                                if tile(ui, on, name, |p, r, ink| kind_icon(p, r, kind, rounded, ink)) {
-                                    self.kind = kind;
-                                    if kind == ShapeKind::Rectangle {
-                                        self.rounded = rounded;
-                                        if rounded {
-                                            self.matched = true;
-                                            let before = self.corner;
-                                            self.match_corner(&cut, &kept);
-                                            // nothing to match: a gentle rounding to start from
-                                            if self.corner <= 0.0 || self.corner == before && before <= 0.0 {
-                                                self.corner = self.rect.map_or(40.0, |r| {
-                                                    let [x0, y0, x1, y1] = normal(r);
-                                                    ((x1 - x0).min(y1 - y0) * 0.12).max(4.0)
-                                                });
-                                            }
+                                self.kind = kind;
+                                if kind == ShapeKind::Rectangle {
+                                    self.rounded = rounded;
+                                    if rounded {
+                                        self.matched = true;
+                                        let before = self.corner;
+                                        self.match_corner(&cut, &kept);
+                                        // nothing to match: a gentle rounding to start from
+                                        if self.corner <= 0.0 || self.corner == before && before <= 0.0 {
+                                            self.corner = self.rect.map_or(40.0, |r| {
+                                                let [x0, y0, x1, y1] = normal(r);
+                                                ((x1 - x0).min(y1 - y0) * 0.12).max(4.0)
+                                            });
                                         }
                                     }
                                 }
                             }
-                            ui.add_space(10.0);
-                            for (make, name) in [
-                                (ShapeMake::Fill, "Fill"),
-                                (ShapeMake::Outline, "Outline"),
-                                (ShapeMake::Select, "Selection"),
-                            ] {
-                                if tile(ui, self.make == make, name, |p, r, ink| make_icon(p, r, make, ink)) {
-                                    self.make = make;
-                                }
+                        }
+                    }
+                    ui.add_space(14.0);
+                    // a border is always an edge: what it makes isn't asked
+                    if !self.border {
+                        for (make, name) in [
+                            (ShapeMake::Fill, "Fill"),
+                            (ShapeMake::Outline, "Outline"),
+                            (ShapeMake::Select, "Selection"),
+                        ] {
+                            if tile(ui, self.make == make, name, |p, r, ink| make_icon(p, r, make, ink)) {
+                                self.make = make;
                             }
-                            ui.add_space(10.0);
-                            if tile(ui, self.square, "Keep square (or hold Shift)", |p, r, ink| {
-                                p.rect_stroke(r.shrink(2.0), 1.0, Stroke::new(2.0, ink), egui::StrokeKind::Middle);
-                                p.text(r.center(), Align2::CENTER_CENTER, "1:1", egui::FontId::proportional(10.0), ink);
-                            }) {
-                                self.square = !self.square;
-                            }
+                        }
+                        ui.add_space(14.0);
+                    }
+                    if tile(ui, self.square, "Keep square (or hold Shift)", |p, r, ink| {
+                        p.rect_stroke(r.shrink(2.0), 1.0, Stroke::new(2.0, ink), egui::StrokeKind::Middle);
+                        p.text(r.center(), Align2::CENTER_CENTER, "1:1", egui::FontId::proportional(10.0), ink);
+                    }) {
+                        self.square = !self.square;
+                    }
+                    ui.add_space(14.0);
+                    // turns, as the Selection tool's
+                    let held = self.rect.is_some();
+                    let turnable = held && self.kind != ShapeKind::Line;
+                    ui.add_enabled_ui(held, |ui| {
+                        if tile(ui, false, "Rotate 90°", |p, r, ink| turn_icon(p, r, "90", ink)) {
+                            self.rotate();
+                            self.match_corner(&cut, &kept);
+                        }
+                    });
+                    ui.add_enabled_ui(turnable, |ui| {
+                        if tile(ui, false, "Turn 45°", |p, r, ink| turn_icon(p, r, "45", ink)) {
+                            let deg = (self.angle.to_degrees() + 45.0).rem_euclid(360.0);
+                            self.angle = ((deg / 45.0).round() * 45.0).rem_euclid(360.0).to_radians();
+                        }
+                    });
+                    ui.add_enabled_ui(turnable && self.angle != 0.0, |ui| {
+                        if tile(ui, false, "Straighten", |p, r, ink| {
+                            p.line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(2.0, ink));
+                            p.line_segment(
+                                [pos2(r.center().x, r.top()), pos2(r.center().x, r.bottom())],
+                                Stroke::new(2.0, ink),
+                            );
+                        }) {
+                            self.angle = 0.0;
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+                // the chosen shape's settings: its corners, its edge's width, and the card
+                ui.horizontal(|ui| {
+                    ui.set_height(30.0);
+                    let inches = |px: f32| format!("{:.0} px · {:.3}\"", px, px / per_inch);
+                    if self.kind == ShapeKind::Rectangle && (self.rounded || self.border) {
+                        let most = self.rect.map_or(cw.min(ch) / 2.0, |r| {
+                            let [x0, y0, x1, y1] = normal(r);
+                            ((x1 - x0).min(y1 - y0) / 2.0).max(1.0)
                         });
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            let per_inch = cw / (card.width_in + 2.0 * card.bleed_in).max(0.1);
-                            if self.kind == ShapeKind::Rectangle && self.rounded {
-                                let most = self.rect.map_or(cw.min(ch) / 2.0, |r| {
-                                    let [x0, y0, x1, y1] = normal(r);
-                                    ((x1 - x0).min(y1 - y0) / 2.0).max(1.0)
-                                });
-                                let before = self.corner;
-                                ui.label("Corners");
-                                ui.add(egui::Slider::new(&mut self.corner, 0.0..=most.max(1.0)).show_value(false));
-                                if self.corner != before {
-                                    self.matched = false;
-                                }
-                                ui.label(format!("{:.0} px · {:.3}\"", self.corner, self.corner / per_inch));
-                                if ui.checkbox(&mut self.matched, "Match corners").changed() {
-                                    self.match_corner(&cut, &kept);
-                                }
-                                ui.separator();
-                            }
-                            if self.kind == ShapeKind::Line || self.make == ShapeMake::Outline {
-                                ui.label("Width");
-                                ui.add(egui::Slider::new(&mut self.width, 1.0..=400.0).logarithmic(true).suffix(" px"));
-                                ui.separator();
-                            }
-                            if ui.button("⬚ Card edge").on_hover_text("A rounded rectangle on the card's cut").clicked()
-                            {
-                                said = self.commit(session).or(said.take());
-                                self.rect = Some([cut.x0, cut.y0, cut.x1, cut.y1]);
+                        let before = self.corner;
+                        ui.label("Corners");
+                        ui.add(egui::Slider::new(&mut self.corner, 0.0..=most.max(1.0)).show_value(false));
+                        if self.corner != before {
+                            self.matched = false;
+                        }
+                        ui.label(egui::RichText::new(inches(self.corner)).monospace().size(12.0));
+                        if ui.checkbox(&mut self.matched, "Match card").changed() {
+                            self.match_corner(&cut, &kept);
+                        }
+                        ui.add_space(12.0);
+                    }
+                    if self.border || self.kind == ShapeKind::Line || self.make == ShapeMake::Outline {
+                        ui.label(if self.border { "Rim" } else { "Width" });
+                        ui.add(
+                            egui::Slider::new(&mut self.width, 1.0..=(cw.min(ch) / 4.0).max(2.0))
+                                .logarithmic(true)
+                                .show_value(false),
+                        );
+                        ui.label(egui::RichText::new(inches(self.width)).monospace().size(12.0));
+                        ui.add_space(12.0);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(egui::Button::selectable(self.card_open, "Card size")).clicked() {
+                            self.card_open = !self.card_open;
+                        }
+                        if ui.button("On the card's edge").on_hover_text("The shape laid on the card's cut").clicked() {
+                            said = self.commit(session).or(said.take());
+                            self.rect = Some([cut.x0, cut.y0, cut.x1, cut.y1]);
+                            self.angle = 0.0;
+                            if !self.border {
                                 self.kind = ShapeKind::Rectangle;
                                 self.rounded = true;
-                                self.corner = cut.corner;
-                                self.matched = true;
                             }
-                            if ui.add_enabled(self.rect.is_some(), egui::Button::new("⟳ Rotate 90°")).clicked() {
-                                self.rotate();
-                                self.match_corner(&cut, &kept);
-                            }
-                            // as the Selection tool's: a turn of 45° at a time, and back upright
-                            let turnable = self.rect.is_some() && self.kind != ShapeKind::Line;
-                            if ui.add_enabled(turnable, egui::Button::new("↻ 45°")).clicked() {
-                                let deg = (self.angle.to_degrees() + 45.0).rem_euclid(360.0);
-                                self.angle = ((deg / 45.0).round() * 45.0).rem_euclid(360.0).to_radians();
-                            }
-                            if ui.add_enabled(turnable && self.angle != 0.0, egui::Button::new("Straighten")).clicked()
-                            {
-                                self.angle = 0.0;
-                            }
-                            if ui.add(egui::Button::selectable(self.card_open, "Card size…")).clicked() {
-                                self.card_open = !self.card_open;
-                            }
-                            ui.separator();
-                            if ui.add_enabled(self.rect.is_some(), egui::Button::new("Cancel")).clicked() {
-                                self.discard(session);
-                            }
-                            let apply = egui::Button::new(egui::RichText::new("Apply").strong()).fill(argb(pc::ACCENT));
-                            if ui.add_enabled(self.rect.is_some(), apply).clicked() {
-                                said = self.commit(session).or(said.take());
-                            }
-                        });
-                        ui.label(
-                egui::RichText::new(
-                    "Drag to draw · drag the dots to resize · drag inside to move · start a new shape to keep this one",
-                )
-                .size(11.5)
-                .color(Color32::from_gray(150)),
-            );
-                        if self.card_open {
-                            ui.add_space(4.0);
+                            self.corner = cut.corner;
+                            self.matched = true;
+                        }
+                    });
+                });
+            });
+        // the card's settings, over the panel's right end
+        if self.card_open && self.tab == Tab::Shapes {
+            let at = pos2(window.right() - 16.0, panel.top() - 8.0);
+            egui::Area::new(Id::unique("shapes card"))
+                .fixed_pos(at)
+                .pivot(Align2::RIGHT_BOTTOM)
+                .order(Order::Foreground)
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style()).inner_margin(12.0).show(ui, |ui| {
+                        ui.spacing_mut().button_padding = vec2(10.0, 6.0);
+                        let was = *card;
+                        egui::Grid::new("card settings").num_columns(2).spacing(vec2(12.0, 8.0)).show(ui, |ui| {
+                            ui.label("Corner");
                             ui.horizontal(|ui| {
-                                let was = *card;
-                                ui.label("Card corner");
                                 for (name, mm) in CORNERS {
                                     if ui
                                         .add(egui::Button::selectable((card.corner_mm - mm).abs() < 0.01, name))
@@ -830,29 +876,30 @@ impl Shapes {
                                         .speed(0.05)
                                         .suffix(" mm"),
                                 );
-                                ui.separator();
-                                ui.label("Bleed");
+                            });
+                            ui.end_row();
+                            ui.label("Bleed");
+                            ui.horizontal(|ui| {
                                 if ui.add(egui::Button::selectable(card.bleed_in == 0.0, "None")).clicked() {
                                     card.bleed_in = 0.0;
                                 }
                                 if ui.add(egui::Button::selectable(card.bleed_in == 0.125, "1/8\"")).clicked() {
                                     card.bleed_in = 0.125;
                                 }
-                                ui.separator();
-                                ui.label("Card width");
-                                ui.add(
-                                    egui::DragValue::new(&mut card.width_in)
-                                        .range(0.5..=20.0)
-                                        .speed(0.01)
-                                        .suffix(" in"),
-                                );
-                                if *card != was {
-                                    said = Some(Said::Card(*card));
-                                }
                             });
+                            ui.end_row();
+                            ui.label("Width");
+                            ui.add(
+                                egui::DragValue::new(&mut card.width_in).range(0.5..=20.0).speed(0.01).suffix(" in"),
+                            );
+                            ui.end_row();
+                        });
+                        if *card != was {
+                            said = Some(Said::Card(*card));
                         }
                     });
-            });
+                });
+        }
         if self.tab == Tab::Shapes {
             self.refresh(session);
         }
@@ -1352,6 +1399,31 @@ impl Shapes {
     }
 
     /// The shape turned a quarter about its middle.
+    /// The Border chosen: a rounded rectangle's edge, on the card's cut when nothing is held yet
+    /// (else the shape held becomes one), its rim an eighth of an inch to start.
+    fn choose_border(&mut self, cut: &PlacedShape, per_inch: f32) {
+        if !self.border {
+            self.width = (per_inch * 0.125).max(2.0);
+        }
+        self.border = true;
+        self.kind = ShapeKind::Rectangle;
+        self.rounded = true;
+        self.make = ShapeMake::Outline;
+        if self.rect.is_none() {
+            self.rect = Some([cut.x0, cut.y0, cut.x1, cut.y1]);
+            self.angle = 0.0;
+            self.corner = cut.corner;
+            self.matched = true;
+        }
+    }
+
+    /// The Border chosen, as its tile does (for tests).
+    #[cfg(test)]
+    pub fn pick_border_for_tests(&mut self) {
+        let cut = PlacedShape { x0: 100.0, y0: 100.0, x1: 1000.0, y1: 1400.0, corner: 60.0 };
+        self.choose_border(&cut, 300.0);
+    }
+
     fn rotate(&mut self) {
         let Some([x0, y0, x1, y1]) = self.rect else { return };
         let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
@@ -1413,6 +1485,30 @@ fn kind_icon(p: &egui::Painter, r: Rect, kind: ShapeKind, rounded: bool, ink: Co
 }
 
 /// What a shape makes, as a picture in `r`: filled, outlined, or a selection's dashes.
+/// A border's picture: a rounded frame with its rim.
+fn border_icon(p: &egui::Painter, r: Rect, ink: Color32) {
+    let outer = Rect::from_center_size(r.center(), vec2(r.width() * 0.72, r.height() * 0.9));
+    p.rect_filled(outer, 5.0, ink);
+    p.rect_filled(outer.shrink(4.0), 2.0, Color32::from_rgb(30, 30, 30));
+}
+
+/// A turn's picture: a curved arrow round its degrees.
+fn turn_icon(p: &egui::Painter, r: Rect, degrees: &str, ink: Color32) {
+    let c = r.center();
+    let radius = r.width().min(r.height()) * 0.42;
+    let arc: Vec<Pos2> = (0..=20)
+        .map(|i| {
+            let t = -0.6 + i as f32 / 20.0 * 4.6;
+            c + vec2(t.cos(), t.sin()) * radius
+        })
+        .collect();
+    if let Some(&end) = arc.last() {
+        p.circle_filled(end, 2.5, ink);
+    }
+    p.add(Shape::line(arc, Stroke::new(1.8, ink)));
+    p.text(c, Align2::CENTER_CENTER, degrees, egui::FontId::proportional(10.0), ink);
+}
+
 fn make_icon(p: &egui::Painter, r: Rect, make: ShapeMake, ink: Color32) {
     let r = r.shrink(1.0);
     match make {
