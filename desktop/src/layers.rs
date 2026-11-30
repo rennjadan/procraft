@@ -652,7 +652,7 @@ impl Layers {
                                 let area = if slide < 0.0 { row } else { at.intersect(row) };
                                 let response = ui.interact(area, id, Sense::click_and_drag());
                                 if slide < 0.0 {
-                                    self.swipe_buttons(ui, session, l, row, alone);
+                                    self.swipe_buttons(ui, session, l, row, slide, alone);
                                 }
                                 if response.is_pointer_button_down_on()
                                     && self.press.is_none()
@@ -1189,7 +1189,10 @@ impl Layers {
 
     /// The buttons a row slid left shows behind it: Lock (or Unlock), Duplicate (not for a mask)
     /// and Delete (Clear for the only layer).
-    fn swipe_buttons(&mut self, ui: &Ui, session: &CanvasSession, l: &LayerInfo, row: Rect, alone: bool) {
+    fn swipe_buttons(&mut self, ui: &Ui, session: &CanvasSession, l: &LayerInfo, row: Rect, slide: f32, alone: bool) {
+        // shown only where the row has slid off them, as Procreate's: the row (its fill all but
+        // clear on a dark panel) never shows its name or boxes over them
+        let painter = ui.painter().with_clip_rect(revealed(row, slide).intersect(ui.clip_rect()));
         let mut buttons = vec![(if l.locked { "Unlock" } else { "Lock" }, SWIPE_FILL, SWIPE_INK)];
         // a text layer's semi-lock: its box and typeface kept, its words still editable
         if l.text && !l.locked {
@@ -1204,8 +1207,8 @@ impl Layers {
         for (label, fill, ink) in buttons.into_iter().rev() {
             let rect = Rect::from_min_max(pos2(right - SWIPE_BUTTON, row.top()), pos2(right, row.bottom()));
             right -= SWIPE_BUTTON + SWIPE_GAP;
-            ui.painter().rect_filled(rect, 8, argb(fill));
-            text(ui.painter(), rect.center(), Align2::CENTER_CENTER, label, 15.0, Weight::Medium, argb(ink));
+            painter.rect_filled(rect, 8, argb(fill));
+            text(&painter, rect.center(), Align2::CENTER_CENTER, label, 15.0, Weight::Medium, argb(ink));
             // a tap alone, on a row that is open and still: the end of a swipe never presses one
             let still = self.press.is_none_or(|p| p.way == Way::Undecided)
                 && self.swiped == Some(l.id)
@@ -2429,6 +2432,12 @@ fn closed_contents(layers: &[LayerInfo]) -> HashMap<u64, Vec<(LayerInfo, u32)>> 
 }
 
 /// How far a row slides left to show its buttons: 6 past them.
+/// Where a row slid `slide` points (left, below 0) has uncovered its buttons: from its slid right
+/// edge (and the gap after it) to its own.
+fn revealed(row: Rect, slide: f32) -> Rect {
+    Rect::from_min_max(pos2((row.right() + slide + SWIPE_GAP).min(row.right()), row.top()), row.max)
+}
+
 fn swipe_reach(l: &LayerInfo) -> f32 {
     let buttons = if l.kind == LayerType::Mask {
         2.0
@@ -3074,6 +3083,106 @@ mod tests {
             frame(&mut layers, Vec::new());
         }
         (dragged, distance(&layers))
+    }
+
+    /// A row's buttons show only where it has slid off them: none closed, its slide's width less
+    /// the gap part way, all of them open.
+    #[test]
+    fn a_row_s_buttons_show_only_where_it_has_slid_off_them() {
+        let row = Rect::from_min_size(pos2(100.0, 50.0), vec2(320.0, 60.0));
+        assert_eq!(revealed(row, 0.0).width(), 0.0);
+        assert!((revealed(row, -100.0).width() - (100.0 - SWIPE_GAP)).abs() < 1e-3);
+        assert_eq!(revealed(row, -100.0).right(), row.right());
+        assert!(revealed(row, -320.0).left() < row.left() + 10.0);
+    }
+
+    /// A row whose blend modes are open, swiped left by a finger while another layer is the
+    /// current one: it slides steadily with the finger to its buttons and stays there, never
+    /// jumping back between frames (it showed its name through its buttons, flickering).
+    #[test]
+    fn a_row_with_its_blend_modes_open_swipes_steadily_to_its_buttons() {
+        for touch_input in [true, false] {
+            let (ctx, mut look) = (egui::Context::default(), Look::default());
+            crate::look::install_fonts(&ctx);
+            let session = CanvasSession::new(64, 64);
+            session.add_layer();
+            session.add_layer();
+            let (mut layers, mut colours) = (Layers::default(), Colours::default());
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0));
+            let button = Rect::from_min_size(pos2(1000.0, 10.0), vec2(40.0, 40.0));
+            let mut step = 0;
+            let mut frame = |layers: &mut Layers, events: Vec<Event>| {
+                let raw = RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(f64::from(step) / 60.0),
+                    events,
+                    ..RawInput::default()
+                };
+                step += 1;
+                let mut output = ctx.clone().run_ui(raw, |ui| {
+                    layers.show(
+                        ui.ctx(),
+                        &mut look,
+                        &session,
+                        &mut colours,
+                        crate::panel::Hang::Button(button),
+                        &mut Vec::new(),
+                    );
+                });
+                output.textures_delta.clear();
+            };
+            // the layer under the current one, its blend modes open
+            let all = session.layers();
+            let current = all.iter().find(|l| l.current).map(|l| l.id).unwrap();
+            let id = all.iter().find(|l| !l.current && l.kind == LayerType::Paint).map(|l| l.id).unwrap();
+            assert_ne!(id, current);
+            layers.blend = Some(Blend { id, scroll: 0.0, motion: BlendMotion::Resting });
+            for _ in 0..40 {
+                frame(&mut layers, Vec::new());
+            }
+            let row = layers.last_rows[&id];
+            let touch = |phase, pos| Event::Touch {
+                device_id: egui::TouchDeviceId(1),
+                id: egui::TouchId(1),
+                phase,
+                pos,
+                force: None,
+            };
+            let button_at = |pos, pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            let touch_event = |phase, pos| touch_input.then(|| touch(phase, pos));
+            let mut at = pos2(row.right() - 40.0, row.center().y);
+            let mut events = vec![Event::PointerMoved(at), button_at(at, true)];
+            events.extend(touch_event(egui::TouchPhase::Start, at));
+            frame(&mut layers, events);
+            let mut slides = Vec::new();
+            for _ in 0..20 {
+                at.x -= 12.0;
+                let mut events = vec![Event::PointerMoved(at)];
+                events.extend(touch_event(egui::TouchPhase::Move, at));
+                frame(&mut layers, events);
+                slides.push(layers.slid.get(&id).copied().unwrap_or(0.0));
+            }
+            let mut events = vec![button_at(at, false)];
+            if let Some(end) = touch_event(egui::TouchPhase::End, at) {
+                events.extend([end, Event::PointerGone]);
+            }
+            frame(&mut layers, events);
+            for _ in 0..40 {
+                frame(&mut layers, Vec::new());
+                slides.push(layers.slid.get(&id).copied().unwrap_or(0.0));
+            }
+            for pair in slides.windows(2) {
+                let [a, b] = [pair[0], pair[1]];
+                assert!(b <= a + 0.5, "touch {touch_input}: slid back from {a} to {b}: {slides:?}");
+            }
+            assert_eq!(layers.swiped, Some(id), "touch {touch_input}: open to its buttons: {slides:?}");
+            assert!(layers.blend.as_ref().is_some_and(|b| b.id == id), "its blend modes stay open");
+        }
     }
 
     #[test]
