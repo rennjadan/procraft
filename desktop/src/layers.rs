@@ -755,6 +755,11 @@ impl Layers {
         // a layer tapped: picked layers give way to it; the current one shows its options (or
         // hides them); any other becomes the current one
         if let Some(l) = tapped {
+            // another layer tapped: the blend modes open under one go away, as Procreate's
+            if self.blend.as_ref().is_some_and(|b| b.id != l.id) {
+                self.blend = None;
+                session.finish_layer_blend();
+            }
             if chosen_tile && l.kind != LayerType::Group {
                 // on a model the row means the layer itself: its colour, no channel's tile
                 session.leave_channel_tiles();
@@ -3083,6 +3088,83 @@ mod tests {
             frame(&mut layers, Vec::new());
         }
         (dragged, distance(&layers))
+    }
+
+    /// A layer's blend modes open, another layer tapped: they close, and that layer is chosen.
+    #[test]
+    fn another_layer_tapped_closes_the_blend_modes_open() {
+        for touch_input in [true, false] {
+            let (ctx, mut look) = (egui::Context::default(), Look::default());
+            crate::look::install_fonts(&ctx);
+            let session = CanvasSession::new(64, 64);
+            session.add_layer();
+            session.add_layer();
+            let (mut layers, mut colours) = (Layers::default(), Colours::default());
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0));
+            let button = Rect::from_min_size(pos2(1000.0, 10.0), vec2(40.0, 40.0));
+            let mut step = 0;
+            let mut frame = |layers: &mut Layers, events: Vec<Event>| {
+                let raw = RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(f64::from(step) / 60.0),
+                    events,
+                    ..RawInput::default()
+                };
+                step += 1;
+                let mut output = ctx.clone().run_ui(raw, |ui| {
+                    layers.show(
+                        ui.ctx(),
+                        &mut look,
+                        &session,
+                        &mut colours,
+                        crate::panel::Hang::Button(button),
+                        &mut Vec::new(),
+                    );
+                });
+                output.textures_delta.clear();
+            };
+            let all = session.layers();
+            let current = all.iter().find(|l| l.current).map(|l| l.id).unwrap();
+            let paints: Vec<u64> =
+                all.iter().filter(|l| l.kind == LayerType::Paint && !l.current).map(|l| l.id).collect();
+            let (open, other) = (paints[0], paints[1]);
+            assert_ne!(other, current);
+            layers.blend = Some(Blend { id: open, scroll: 0.0, motion: BlendMotion::Resting });
+            for _ in 0..40 {
+                frame(&mut layers, Vec::new());
+            }
+            // a tap on the other row's name
+            let row = layers.last_rows[&other];
+            let at = pos2(row.left() + row.width() * 0.45, row.center().y);
+            let touch = |phase| Event::Touch {
+                device_id: egui::TouchDeviceId(1),
+                id: egui::TouchId(1),
+                phase,
+                pos: at,
+                force: None,
+            };
+            let button_at = |pressed| Event::PointerButton {
+                pos: at,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            let mut events = vec![Event::PointerMoved(at), button_at(true)];
+            if touch_input {
+                events.push(touch(egui::TouchPhase::Start));
+            }
+            frame(&mut layers, events);
+            let mut events = vec![button_at(false)];
+            if touch_input {
+                events.extend([touch(egui::TouchPhase::End), Event::PointerGone]);
+            }
+            frame(&mut layers, events);
+            for _ in 0..30 {
+                frame(&mut layers, Vec::new());
+            }
+            assert!(layers.blend.is_none(), "touch {touch_input}: the blend modes closed");
+            assert!(session.layers().iter().any(|l| l.id == other && l.current), "touch {touch_input}: chosen");
+        }
     }
 
     /// A row's buttons show only where it has slid off them: none closed, its slide's width less
