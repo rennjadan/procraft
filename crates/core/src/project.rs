@@ -1842,7 +1842,7 @@ impl CanvasSession {
     }
 
     pub fn name(&self) -> String {
-        self.shared.lock().name.clone()
+        readable_name(&self.shared.lock().name)
     }
 
     /// When the artwork was made, its strokes, the time spent on it (up to now) and its author.
@@ -2791,12 +2791,56 @@ impl CanvasSession {
 /// Artwork" with none left; a layered package's (`package`) with underscores for its spaces.
 #[uniffi::export]
 pub fn export_file_name(name: String, package: bool) -> String {
-    let kept: String = name.chars().filter(|c| c.is_alphanumeric() || " _-".contains(*c)).collect();
-    let base = match kept.trim() {
+    // as written, but for what a file's name can't hold anywhere (Windows the strictest): a
+    // colon as the colon-like letter Windows takes (read back as a colon), the rest as "-" or
+    // dropped, and no dot or space at its end
+    let kept: String = readable_name(&name)
+        .chars()
+        .filter_map(|c| match c {
+            ':' => Some('\u{a789}'),
+            '/' | '\\' | '|' => Some('-'),
+            '*' | '?' | '"' | '<' | '>' => None,
+            c if c.is_control() => None,
+            c => Some(c),
+        })
+        .collect();
+    let base = match kept.trim().trim_end_matches(['.', ' ']) {
         "" => "Untitled Artwork",
         k => k,
     };
     if package { base.replace(' ', "_") } else { base.to_owned() }
+}
+
+/// A name as it was written, from how a file's name had to hold it: the characters Windows
+/// forbids in file names come over from a Mac, iPad or Linux as stand-ins no font draws (a colon
+/// as U+F03A, as Cygwin, WSL and Git keep them, or as U+A789, as OneDrive does; Services for
+/// Macintosh's own table at U+F020..U+F029), each read back as itself.
+pub fn readable_name(name: &str) -> String {
+    if !name.chars().any(|c| ('\u{f001}'..='\u{f07f}').contains(&c) || c == '\u{a789}') {
+        return name.to_owned();
+    }
+    name.chars()
+        .filter_map(|c| match u32::from(c) {
+            0xa789 => Some(':'),
+            // Services for Macintosh (and a Mac's SMB): '"' '*' '/' '<' '>' '?' '\' '|', a space
+            // or a dot at the end
+            0xf020 => Some('"'),
+            0xf021 => Some('*'),
+            0xf022 => Some('/'),
+            0xf023 => Some('<'),
+            0xf024 => Some('>'),
+            0xf025 => Some('?'),
+            0xf026 => Some('\\'),
+            0xf027 => Some('|'),
+            0xf028 => Some(' '),
+            0xf029 => Some('.'),
+            // the controls, kept out
+            0xf001..=0xf01f => None,
+            // the rest as Cygwin and its kind keep them: the character 0xF000 on
+            n @ 0xf02a..=0xf07e => char::from_u32(n - 0xf000),
+            _ => Some(c),
+        })
+        .collect()
 }
 
 /// How finely JPEGs are written (1..100): fine enough to keep a painting's edges and grain.

@@ -12230,10 +12230,20 @@ fn a_canvas_keeps_its_colour_profile() {
 
 #[test]
 fn an_export_is_named_after_its_artwork() {
-    use crate::project::export_file_name;
-    assert_eq!(export_file_name(" Sky / Sea: 2 ".to_owned(), false), "Sky  Sea 2");
-    assert_eq!(export_file_name("?!".to_owned(), false), "Untitled Artwork");
+    use crate::project::{export_file_name, readable_name};
+    // what a file's name can't hold: a colon as the colon-like letter Windows takes, a slash as a
+    // dash, the rest dropped; the name's own characters (an apostrophe, accents) kept
+    assert_eq!(export_file_name(" Sky / Sea: 2 ".to_owned(), false), "Sky - Sea\u{a789} 2");
+    assert_eq!(
+        export_file_name("1:09_Voltro\u{2019}s Gauntlets".to_owned(), false),
+        "1\u{a789}09_Voltro\u{2019}s Gauntlets"
+    );
+    assert_eq!(export_file_name("Caf\u{e9} \"Noir\"?".to_owned(), false), "Caf\u{e9} Noir");
+    assert_eq!(export_file_name("?*".to_owned(), false), "Untitled Artwork");
+    assert_eq!(export_file_name("Done...".to_owned(), false), "Done");
     assert_eq!(export_file_name(String::new(), true), "Untitled_Artwork");
+    // a colon exported comes back a colon
+    assert_eq!(readable_name(&export_file_name("1:09".to_owned(), false)), "1:09");
     assert_eq!(export_file_name("Night walk".to_owned(), true), "Night_walk");
 }
 
@@ -27067,4 +27077,23 @@ fn the_gaussian_blur_painted_on_reads_its_pyramid_and_on_the_layer_its_sigma() {
     s.adjustment_pencil(true);
     assert_eq!(s.shared.lock().last_filter, Some(Filter::PyramidBlur { amount: 0.6 }));
     s.adjustment_end(false);
+}
+
+/// Names whose forbidden characters came over as stand-ins (a Mac's, an iPad's or Linux's, copied
+/// to Windows) read as written; other names untouched.
+#[test]
+fn a_name_s_stand_ins_read_as_written() {
+    use crate::project::readable_name;
+    // Cygwin, WSL and Git: the character 0xF000 on
+    assert_eq!(readable_name("1\u{f03a}09_Voltro\u{2019}s_Guantlets"), "1:09_Voltro\u{2019}s_Guantlets");
+    assert_eq!(readable_name("Why\u{f03f} \u{f03c}tag\u{f03e} a\u{f07c}b"), "Why? <tag> a|b");
+    // OneDrive's colon
+    assert_eq!(readable_name("1\u{a789}02_Voltro_Man"), "1:02_Voltro_Man");
+    // Services for Macintosh's table
+    assert_eq!(readable_name("Sky\u{f022}Sea\u{f025}\u{f029}"), "Sky/Sea?.");
+    // the controls' stand-ins dropped; anything else as it is
+    assert_eq!(readable_name("a\u{f001}b"), "ab");
+    for name in ["Bubbler Girl", "Caf\u{e9} \u{65e5}\u{672c}", "Ultra - Bubbler_Girl", "1:01 \u{2605}"] {
+        assert_eq!(readable_name(name), name);
+    }
 }

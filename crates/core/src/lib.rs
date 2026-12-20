@@ -290,7 +290,8 @@ pub use presets::{
 };
 pub use pressure::{pen_pressure, pen_pressure_scale};
 pub use project::{
-    ArtworkInfo, Leaving, PdfBook, export_file_name, read_signature, save_failure_said, write_photo, write_signature,
+    ArtworkInfo, Leaving, PdfBook, export_file_name, read_signature, readable_name, save_failure_said, write_photo,
+    write_signature,
 };
 pub use project::{PackageTimeLapse, artwork_plays, artwork_preview_png, package_time_lapse, preview_side};
 pub use project::{PagesOutcome, PsdOutcome, import_pages, import_psd};

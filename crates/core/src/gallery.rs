@@ -482,7 +482,7 @@ fn read_artwork(dir: &Path) -> Option<GalleryArtwork> {
     let side = |k: &str| document.get(k).and_then(serde_json::Value::as_u64).unwrap_or(0) as u32;
     Some(GalleryArtwork {
         dir: dir.to_string_lossy().into_owned(),
-        name: json.get("name").and_then(serde_json::Value::as_str).unwrap_or(UNTITLED).to_owned(),
+        name: shown_name(json.get("name").and_then(serde_json::Value::as_str).unwrap_or(UNTITLED)),
         width: side("width"),
         height: side("height"),
         modified_ms: modified(&file),
@@ -545,6 +545,17 @@ fn write_order(at: &Path, order: &[String]) {
 }
 
 /// Names the stack in `dir` (written whole); false if it couldn't be.
+/// An artwork's or stack's name as the gallery shows it: as it was written (see
+/// [`crate::project::readable_name`]); a character no stand-in explains, one the system keeps
+/// for its own (no font draws it), told of in the log by its number.
+fn shown_name(name: &str) -> String {
+    let readable = crate::project::readable_name(name);
+    if let Some(c) = readable.chars().find(|c| matches!(u32::from(*c), 0xe000..=0xf8ff)) {
+        log::warn!("an artwork's name holds U+{:04X}, a character only one system draws: {readable:?}", u32::from(c));
+    }
+    readable
+}
+
 fn write_stack_name(dir: &Path, name: &str) -> bool {
     let name = if name.trim().is_empty() { STACK } else { name.trim() };
     let text = serde_json::json!({ "name": name }).to_string();
@@ -605,7 +616,7 @@ impl ArtworkStore {
         }
         let json: Option<serde_json::Value> = fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok());
         let name = json.as_ref().and_then(|j| j.get("name")).and_then(serde_json::Value::as_str).unwrap_or(STACK);
-        Some(GalleryEntry::Stack { dir: dir.to_string_lossy().into_owned(), name: name.to_owned(), artworks })
+        Some(GalleryEntry::Stack { dir: dir.to_string_lossy().into_owned(), name: shown_name(name), artworks })
     }
 
     /// What is in `at` in its order; in the gallery, stacks too. What a run of the app that ended
