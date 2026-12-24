@@ -136,6 +136,7 @@ pub mod grain {
     pub const SPOTS: u32 = 47;
     pub const DISC: u32 = 48;
     pub const SCROLLS: u32 = 49;
+    pub const SQUARE_GRID: u32 = 50;
 }
 
 /// How many pixels wide the stock image our grain `index` is drawn to the proportions of is (a
@@ -162,7 +163,7 @@ pub fn drawn_to_stock_size(index: u32) -> bool {
 /// How many shapes and grains there are: their indices run up to one under. Known without
 /// making them (a library of brushes standing in with them is made long before it draws).
 pub const SHAPE_COUNT: u32 = shape::STUBBLE + 1;
-pub const GRAIN_COUNT: u32 = grain::SCROLLS + 1;
+pub const GRAIN_COUNT: u32 = grain::SQUARE_GRID + 1;
 
 /// The Coarse grain's tooth: below this the fibres darken it, by this much a unit.
 const COARSE_LIGHT: f32 = 0.6;
@@ -1943,6 +1944,7 @@ const GRAIN_NAMES: [&str; GRAIN_COUNT as usize] = [
     "Spots",
     "Disc",
     "Scrolls",
+    "Square Grid",
 ];
 
 fn make_grains() -> Vec<GrayImage> {
@@ -2222,6 +2224,7 @@ fn draw_grain(index: u32, side: usize) -> Option<Vec<u8>> {
         grain::SPOTS => spots(side),
         grain::DISC => disc(side),
         grain::SCROLLS => scrolls(side),
+        grain::SQUARE_GRID => square_grid(side),
         _ => return None,
     })
 }
@@ -2470,6 +2473,19 @@ fn dot_grid(side: usize) -> Vec<u8> {
         let corner = wrapped(x, 0.0).hypot(wrapped(y, 0.0));
         let middle = wrapped(x, 0.5).hypot(wrapped(y, 0.5));
         1.0 - mark(corner.min(middle), HALF, side)
+    })
+}
+
+/// Squares on black, equal and evenly apart in straight rows and columns: sixteen to the tile each
+/// way, each three fifths of its place across (so the gaps between are two fifths), their edges
+/// hard (a texel's ramp). White where the paint shows.
+fn square_grid(side: usize) -> Vec<u8> {
+    const ACROSS: f32 = 16.0;
+    const HALF: f32 = 0.3 / ACROSS;
+    field(side, |x, y| {
+        // how far from the middle of its square's place, the farther way (a square's own distance)
+        let d = wrapped(x * ACROSS, 0.5).max(wrapped(y * ACROSS, 0.5)) / ACROSS;
+        mark(d, HALF, side)
     })
 }
 

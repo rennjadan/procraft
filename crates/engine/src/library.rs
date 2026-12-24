@@ -119,6 +119,7 @@ pub fn library() -> Vec<BrushSet> {
                 leather(),
                 sandpaper(),
                 checkerboard(),
+                renn_grid(),
             ],
         },
         BrushSet {
@@ -2196,6 +2197,32 @@ fn sandpaper() -> Brush {
 fn checkerboard() -> Brush {
     texture_brush("Checkerboard", grain::CHECKER, 128.0)
 }
+
+/// Renn's grid: a hard round tip filled with equal squares in straight rows, held to the canvas
+/// (they line up with it, whichever way the stroke goes), the same size however big the brush (it
+/// covers more of them, not bigger ones), and strokes over strokes land on the same squares:
+/// nothing builds up between them.
+fn renn_grid() -> Brush {
+    named(
+        "Renn Grid",
+        Brush {
+            spacing: 0.04,
+            hardness: 1.0,
+            max_size: 600.0,
+            flow: 1.0,
+            pressure_size: 0.0,
+            pressure_opacity: 0.0,
+            shape: Shape::default(),
+            // sixteen squares to 256 canvas pixels: a square every 16 pixels, 9.6 across
+            grain: paper(grain::SQUARE_GRID, 256.0, 1.0),
+            rendering: Rendering::Strongest,
+            ..canvas_texture()
+        },
+    )
+}
+
+/// Brushes the library pins in its Recent set (its favourites) when they first join it.
+pub const PINNED_ON_ARRIVAL: [&str; 1] = ["Renn Grid"];
 
 // Drawing
 

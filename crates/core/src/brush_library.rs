@@ -141,6 +141,35 @@ impl CanvasSession {
     }
 }
 
+/// Pins in the Recent set each brush of [`procraft_engine::library::PINNED_ON_ARRIVAL`] that
+/// shipped after the first `had(set)` of its set (now `shipped[set]`), where the library holds it.
+fn pin_arrivals(session: &CanvasSession, shipped: &[u32], had: &dyn Fn(usize) -> usize) {
+    let places: Vec<(usize, usize)> = {
+        let st = session.shared.lock();
+        let mut places = Vec::new();
+        for (s, set) in st.shipped.iter().enumerate() {
+            let now = shipped.get(s).map_or(set.brushes.len(), |&n| n as usize);
+            for (i, brush) in set.brushes.iter().enumerate().take(now).skip(had(s)) {
+                if !procraft_engine::library::PINNED_ON_ARRIVAL.contains(&brush.name.as_str()) {
+                    continue;
+                }
+                let held = st
+                    .library
+                    .iter()
+                    .enumerate()
+                    .find_map(|(at, l)| l.origins.iter().position(|o| *o == Some((s, i))).map(|k| (at, k)));
+                places.extend(held);
+            }
+        }
+        places
+    };
+    for (set, index) in places {
+        if session.pin_recent_brush(set as u32, index as u32, true) {
+            log::info!("brush pinned in Recent as it joined the library: set {set}, brush {index}");
+        }
+    }
+}
+
 /// Where the brush that started as shipped `origin` is in `library`, else the first place.
 pub(crate) fn place_of(library: &[LibrarySet], origin: (usize, usize)) -> (usize, usize) {
     library
@@ -1678,6 +1707,12 @@ impl CanvasSession {
             (true, false) => seen.clone(),
             (false, _) => self.shipped_brush_counts(),
         };
+        // brushes pinned on arrival (favourites from the start): pinned in the Recent set as they
+        // first join it, a new library or one they join now (unpinned later, they stay so)
+        if stock || !loaded {
+            let had = |set: usize| if loaded { seen.get(set).copied().unwrap_or(0) as usize } else { 0 };
+            pin_arrivals(self, &shipped, &had);
+        }
         if shipped != seen || kept_seen.is_none() {
             // kept with them, or the next start would put the library back without them (and the
             // choices, as they followed its brushes)

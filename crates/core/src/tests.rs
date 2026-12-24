@@ -27097,3 +27097,113 @@ fn a_name_s_stand_ins_read_as_written() {
         assert_eq!(readable_name(name), name);
     }
 }
+
+/// Renn Grid ships pinned in the Recent set: a new library has it there, and a library kept from
+/// before it shipped gets it, pinned, as it joins; unpinned, it stays so (it joined once).
+#[test]
+fn renn_grid_joins_the_recent_set_pinned_once() {
+    let dir = std::env::temp_dir().join(format!("procraft-renn-grid-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.to_string_lossy().into_owned();
+    let pinned = |s: &CanvasSession| s.recent_brushes().into_iter().any(|b| b.pinned && b.name == "Renn Grid");
+    let place = |s: &CanvasSession| {
+        s.brush_library()
+            .iter()
+            .enumerate()
+            .find_map(|(at, set)| set.brushes.iter().position(|b| b.name == "Renn Grid").map(|k| (at as u32, k as u32)))
+    };
+    // a new library: among ours (the Legacy set, after the Checkerboard), pinned
+    let s = CanvasSession::new(32, 32);
+    s.open_brushes(path.clone());
+    let (set, index) = place(&s).expect("Renn Grid in the library");
+    let held = &s.brush_library()[set as usize];
+    assert_eq!(held.name, "Legacy");
+    assert_eq!(held.brushes.get(index as usize - 1).map(|b| b.name.as_str()), Some("Checkerboard"));
+    assert!(pinned(&s), "pinned in a new library");
+    // a library kept before it shipped: without it, and its set seen one brush short
+    assert!(s.pin_recent_brush(set, index, false));
+    assert!(s.delete_brush(set, index));
+    assert!(s.keep_brushes(path.clone()));
+    let textures = s.shared.lock().shipped.iter().position(|set| set.name == "Textures").unwrap();
+    let seen_file = dir.join("seen.txt");
+    let mut seen: Vec<u32> =
+        std::fs::read_to_string(&seen_file).unwrap().split(',').map(|v| v.trim().parse().unwrap()).collect();
+    seen[textures] -= 1;
+    std::fs::write(&seen_file, seen.iter().map(u32::to_string).collect::<Vec<_>>().join(",")).unwrap();
+    let t = CanvasSession::new(32, 32);
+    assert!(t.open_brushes(path.clone()));
+    let (set, index) = place(&t).expect("joined the kept library");
+    assert!(pinned(&t), "pinned as it joined");
+    // unpinned and kept: it stays unpinned
+    assert!(t.pin_recent_brush(set, index, false));
+    assert!(t.keep_brushes(path.clone()));
+    let u = CanvasSession::new(32, 32);
+    assert!(u.open_brushes(path.clone()));
+    assert!(place(&u).is_some() && !pinned(&u), "left unpinned");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Renn Grid painted: hard squares in straight rows on the canvas's grid, the same size for a
+/// small brush and a big one, and a stroke across another leaving each square as it was (no square
+/// over a square). A picture of it at /tmp/renn_grid.png.
+#[test]
+fn renn_grid_paints_squares_on_the_canvas_grid() {
+    let Some(s) = session(512, 512) else { return };
+    let place =
+        s.brush_library().iter().enumerate().find_map(|(at, set)| {
+            set.brushes.iter().position(|b| b.name == "Renn Grid").map(|k| (at as u32, k as u32))
+        });
+    let (set, index) = place.expect("Renn Grid");
+    assert!(s.select_brush(set, index));
+    s.set_color(0.2, 0.9, 0.3);
+    let id = s.layers().iter().find(|l| l.current).unwrap().id;
+    s.set_brush_size(0.15);
+    stroke_across(&s, 120.0, 40.0, 470.0);
+    let once = layer_rgba(&s, id);
+    // a bigger brush down across it
+    s.set_brush_size(0.4);
+    stroke_down(&s, 256.0, 30.0, 480.0);
+    let both = layer_rgba(&s, id);
+    let _ = image::save_buffer("/tmp/renn_grid.png", &both, 512, 512, image::ExtendedColorType::Rgba8);
+    // along a row through the squares' middles: paint and gaps alternating every 16 pixels, about
+    // 10 painted and 6 clear, whichever stroke laid them
+    let row = |rgba: &[u8], y: u32, from: u32, to: u32| -> Vec<bool> {
+        (from..to).map(|x| alpha_in(rgba, 512, x, y) > 128).collect()
+    };
+    let runs = |cells: &[bool]| -> Vec<(bool, usize)> {
+        let mut out: Vec<(bool, usize)> = Vec::new();
+        for &c in cells {
+            match out.last_mut() {
+                Some((v, n)) if *v == c => *n += 1,
+                _ => out.push((c, 1)),
+            }
+        }
+        out
+    };
+    // the squares' middles: a row of the grid near y=120 (squares 9.6 wide every 16)
+    let y =
+        (0..32u32).map(|d| 104 + d).max_by_key(|&y| row(&once, y, 100, 400).iter().filter(|&&c| c).count()).unwrap();
+    let small = runs(&row(&once, y, 100, 400));
+    let inner: Vec<_> = small.iter().skip(1).take(small.len().saturating_sub(2)).collect();
+    assert!(inner.len() > 20, "squares across: {small:?}");
+    for (painted, n) in inner {
+        let want = if *painted { 9.6 } else { 6.4 };
+        assert!((*n as f32 - want).abs() <= 1.5, "{painted} for {n}: {small:?}");
+    }
+    // the big stroke's squares the same size, on the same grid
+    let x = (0..32u32)
+        .map(|d| 240 + d)
+        .max_by_key(|&x| (300..460).filter(|&y| alpha_in(&both, 512, x, y) > 128).count())
+        .unwrap();
+    let column: Vec<bool> = (300..460).map(|y| alpha_in(&both, 512, x, y) > 128).collect();
+    let big = runs(&column);
+    for (painted, n) in big.iter().skip(1).take(big.len().saturating_sub(2)) {
+        let want = if *painted { 9.6 } else { 6.4 };
+        assert!((*n as f32 - want).abs() <= 1.5, "big: {painted} for {n}: {big:?}");
+    }
+    // where both strokes went, the squares are as one stroke left them: nothing filled between
+    let crossed = row(&both, y, 220, 300);
+    let first = row(&once, y, 220, 300);
+    let gaps_filled = crossed.iter().zip(&first).filter(|(b, o)| **b && !**o).count();
+    assert!(gaps_filled < 4, "a second stroke filled {gaps_filled} pixels between squares");
+}
