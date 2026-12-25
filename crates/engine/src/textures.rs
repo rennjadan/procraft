@@ -2478,14 +2478,16 @@ fn dot_grid(side: usize) -> Vec<u8> {
 
 /// Squares on black, equal and evenly apart in straight rows and columns: sixteen to the tile each
 /// way, each three fifths of its place across (so the gaps between are two fifths), their edges
-/// hard (a texel's ramp). White where the paint shows.
+/// hard (a texel's ramp, centred on the edge). White where the paint shows.
 fn square_grid(side: usize) -> Vec<u8> {
     const ACROSS: f32 = 16.0;
     const HALF: f32 = 0.3 / ACROSS;
     field(side, |x, y| {
-        // how far from the middle of its square's place, the farther way (a square's own distance)
+        // how far from the middle of its square's place, the farther way (a square's own distance):
+        // in or out, a half texel's ramp at most (a pen's edge, not a brush's)
         let d = wrapped(x * ACROSS, 0.5).max(wrapped(y * ACROSS, 0.5)) / ACROSS;
-        mark(d, HALF, side)
+        let texel = 1.0 / side as f32;
+        ((HALF - d) / texel + 0.5).clamp(0.0, 1.0)
     })
 }
 

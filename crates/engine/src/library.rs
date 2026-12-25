@@ -2198,24 +2198,33 @@ fn checkerboard() -> Brush {
     texture_brush("Checkerboard", grain::CHECKER, 128.0)
 }
 
-/// Renn's grid: a hard round tip filled with equal squares in straight rows, held to the canvas
-/// (they line up with it, whichever way the stroke goes), the same size however big the brush (it
-/// covers more of them, not bigger ones), and strokes over strokes land on the same squares:
-/// nothing builds up between them.
+/// Renn's grid, a pen: a hard round tip filled with equal squares in straight rows, held to the
+/// canvas (they line up with it, whichever way the stroke goes), the same size however big the pen
+/// (it covers more of them, not bigger ones). It paints as a pen does, never as a brush: always
+/// fully opaque (the opacity slider, pressure and lean change nothing), its edge hard, no taper, so
+/// a stroke over another lands on the same squares as they were, nothing building up.
 fn renn_grid() -> Brush {
     named(
         "Renn Grid",
         Brush {
             spacing: 0.04,
             hardness: 1.0,
-            max_size: 600.0,
+            min_size: 2.0,
+            max_size: 800.0,
+            min_opacity: 1.0,
+            max_opacity: 1.0,
             flow: 1.0,
             pressure_size: 0.0,
             pressure_opacity: 0.0,
             shape: Shape::default(),
-            // sixteen squares to 256 canvas pixels: a square every 16 pixels, 9.6 across
-            grain: paper(grain::SQUARE_GRID, 256.0, 1.0),
+            // sixteen squares to 512 canvas pixels: one every 32 pixels, 19.2 across
+            grain: paper(grain::SQUARE_GRID, 512.0, 1.0),
             rendering: Rendering::Strongest,
+            // each pixel all painted or none (a pen's alpha threshold): no square's edge partly
+            // there for a second stroke to build on, and its corners square
+            extra: [("alpha_threshold".to_owned(), 1.0), ("alpha_threshold_amount".to_owned(), 0.5)]
+                .into_iter()
+                .collect(),
             ..canvas_texture()
         },
     )

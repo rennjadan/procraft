@@ -27143,12 +27143,14 @@ fn renn_grid_joins_the_recent_set_pinned_once() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Renn Grid painted: hard squares in straight rows on the canvas's grid, the same size for a
-/// small brush and a big one, and a stroke across another leaving each square as it was (no square
-/// over a square). A picture of it at /tmp/renn_grid.png.
+/// Renn Grid painted: hard squares in straight rows on the canvas's grid (19.2 pixels across every
+/// 32), the same size for a small pen and a big one, fully opaque with the opacity slider low, and
+/// a stroke across another leaving each square as it was (nothing building up). A picture of it at
+/// /tmp/renn_grid.png.
 #[test]
 fn renn_grid_paints_squares_on_the_canvas_grid() {
-    let Some(s) = session(512, 512) else { return };
+    let Some(s) = session(768, 768) else { return };
+    let side = 768u32;
     let place =
         s.brush_library().iter().enumerate().find_map(|(at, set)| {
             set.brushes.iter().position(|b| b.name == "Renn Grid").map(|k| (at as u32, k as u32))
@@ -27156,23 +27158,20 @@ fn renn_grid_paints_squares_on_the_canvas_grid() {
     let (set, index) = place.expect("Renn Grid");
     assert!(s.select_brush(set, index));
     s.set_color(0.2, 0.9, 0.3);
+    // the opacity slider low: a pen paints fully opaque all the same
+    s.set_brush_opacity(0.3);
     let id = s.layers().iter().find(|l| l.current).unwrap().id;
-    s.set_brush_size(0.15);
-    stroke_across(&s, 120.0, 40.0, 470.0);
+    s.set_brush_size(0.12);
+    stroke_across(&s, 180.0, 40.0, 720.0);
     let once = layer_rgba(&s, id);
-    // a bigger brush down across it
-    s.set_brush_size(0.4);
-    stroke_down(&s, 256.0, 30.0, 480.0);
+    s.set_brush_size(0.35);
+    stroke_down(&s, 384.0, 30.0, 740.0);
     let both = layer_rgba(&s, id);
-    let _ = image::save_buffer("/tmp/renn_grid.png", &both, 512, 512, image::ExtendedColorType::Rgba8);
-    // along a row through the squares' middles: paint and gaps alternating every 16 pixels, about
-    // 10 painted and 6 clear, whichever stroke laid them
-    let row = |rgba: &[u8], y: u32, from: u32, to: u32| -> Vec<bool> {
-        (from..to).map(|x| alpha_in(rgba, 512, x, y) > 128).collect()
-    };
-    let runs = |cells: &[bool]| -> Vec<(bool, usize)> {
+    let _ = image::save_buffer("/tmp/renn_grid.png", &both, side, side, image::ExtendedColorType::Rgba8);
+    let alpha = |rgba: &[u8], x: u32, y: u32| rgba[((y * side + x) * 4 + 3) as usize];
+    let runs = |cells: Vec<bool>| -> Vec<(bool, usize)> {
         let mut out: Vec<(bool, usize)> = Vec::new();
-        for &c in cells {
+        for c in cells {
             match out.last_mut() {
                 Some((v, n)) if *v == c => *n += 1,
                 _ => out.push((c, 1)),
@@ -27180,30 +27179,37 @@ fn renn_grid_paints_squares_on_the_canvas_grid() {
         }
         out
     };
-    // the squares' middles: a row of the grid near y=120 (squares 9.6 wide every 16)
-    let y =
-        (0..32u32).map(|d| 104 + d).max_by_key(|&y| row(&once, y, 100, 400).iter().filter(|&&c| c).count()).unwrap();
-    let small = runs(&row(&once, y, 100, 400));
-    let inner: Vec<_> = small.iter().skip(1).take(small.len().saturating_sub(2)).collect();
-    assert!(inner.len() > 20, "squares across: {small:?}");
-    for (painted, n) in inner {
-        let want = if *painted { 9.6 } else { 6.4 };
-        assert!((*n as f32 - want).abs() <= 1.5, "{painted} for {n}: {small:?}");
+    let squares = |r: &[(bool, usize)], what: &str| {
+        let inner: Vec<_> = r.iter().skip(1).take(r.len().saturating_sub(2)).collect();
+        assert!(inner.len() >= 6, "{what}: squares: {r:?}");
+        for (painted, n) in inner {
+            let want = if *painted { 19.2 } else { 12.8 };
+            assert!((*n as f32 - want).abs() <= 1.5, "{what}: {painted} for {n}: {r:?}");
+        }
+    };
+    // a row through the squares' middles near y=180
+    let y = (164..196u32).max_by_key(|&y| (100..600).filter(|&x| alpha(&once, x, y) > 128).count()).unwrap();
+    squares(&runs((100..600).map(|x| alpha(&once, x, y) > 128).collect()), "small");
+    // fully opaque inside the squares, the slider at 30%
+    let most = (100..600).map(|x| alpha(&once, x, y)).max().unwrap();
+    assert!(most >= 250, "fully opaque: {most}");
+    // the big stroke's squares the same size
+    let x = (368..400u32).max_by_key(|&x| (400..700).filter(|&y| alpha(&both, x, y) > 128).count()).unwrap();
+    squares(&runs((400..700).map(|y| alpha(&both, x, y) > 128).collect()), "big");
+    // each pixel all painted or none (no square's edge partly there)
+    let partial = once.chunks(4).filter(|p| p[3] > 8 && p[3] < 247).count();
+    assert!(partial < 50, "{partial} pixels partly painted");
+    // where both strokes went, the squares as one stroke left them: no pixel more or stronger
+    for y in y - 12..y + 12 {
+        for x in 330..440 {
+            let (a, b) = (alpha(&once, x, y), alpha(&both, x, y));
+            assert!(a == b || a == 0, "built up at ({x}, {y}): {a} to {b}");
+        }
     }
-    // the big stroke's squares the same size, on the same grid
-    let x = (0..32u32)
-        .map(|d| 240 + d)
-        .max_by_key(|&x| (300..460).filter(|&y| alpha_in(&both, 512, x, y) > 128).count())
-        .unwrap();
-    let column: Vec<bool> = (300..460).map(|y| alpha_in(&both, 512, x, y) > 128).collect();
-    let big = runs(&column);
-    for (painted, n) in big.iter().skip(1).take(big.len().saturating_sub(2)) {
-        let want = if *painted { 9.6 } else { 6.4 };
-        assert!((*n as f32 - want).abs() <= 1.5, "big: {painted} for {n}: {big:?}");
-    }
-    // where both strokes went, the squares are as one stroke left them: nothing filled between
-    let crossed = row(&both, y, 220, 300);
-    let first = row(&once, y, 220, 300);
-    let gaps_filled = crossed.iter().zip(&first).filter(|(b, o)| **b && !**o).count();
-    assert!(gaps_filled < 4, "a second stroke filled {gaps_filled} pixels between squares");
+    // squares, not circles: a square's corner painted as its middle is
+    let corners = (330..440)
+        .filter(|&x| alpha(&once, x, y) > 128 && alpha(&once, x - 1, y) < 128)
+        .filter(|&x| (0..19).all(|k| alpha(&once, x + k.min(18), y.saturating_sub(8)) > 128))
+        .count();
+    assert!(corners >= 2, "squares' rows full to their corners");
 }
